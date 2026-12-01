@@ -68,7 +68,7 @@ const cleanLocation = (value) => {
 
 export const extractLocationFromText = (text) => cleanLocation(valueAfterLabel(
   text,
-  ["Địa điểm công tác", "Nơi công tác", "Địa điểm"],
+  ["Địa điểm công tác", "Địa điểm tổ chức", "Nơi công tác", "Địa điểm", "Tại"],
   ["Chi phí", "Kinh phí", "Ngày đi", "Ngày về", "Thời gian", "Phương tiện", "Thành phần"],
 ));
 
@@ -247,6 +247,54 @@ const parseCoordinateParticipants = (rows) => {
   return [...found.values()];
 };
 
+// Training decisions place the attendee roster in an annex (normally page 3)
+// and may put the employee ID in a different column from business-trip forms.
+const parseTrainingDecisionParticipants = (rows) => {
+  const headerIndex = rows.findIndex((row) => /danh\s*số|mã\s*(?:nhân viên|cbc?nv)/iu.test(row.text));
+  if (headerIndex < 0) return [];
+  const found = new Map();
+  rows.slice(headerIndex + 1).forEach((row) => {
+    const employeeCode = findEmployeeCode(row.text);
+    if (!employeeCode || found.has(employeeCode)) return;
+    const codeCell = row.cells.find((cell) => findEmployeeCode(cell.text) === employeeCode);
+    const sourceCells = codeCell
+      ? row.cells.filter((cell) => cell.x < codeCell.x)
+      : row.cells;
+    const fullName = normalize(sourceCells.map((cell) => cell.text).join(" ")
+      .replace(/^\s*\d+[.)]?\s*/, "")
+      .replace(/^(?:ông|bà)\s+/iu, ""));
+    if (!/\p{L}/u.test(fullName)) return;
+    found.set(employeeCode, { employeeCode, fullName, isLeader: false, note: "" });
+  });
+  return [...found.values()];
+};
+
+const extractTrainingContent = (text, fileName) => {
+  const match = text.match(/(?:tham gia|cử[^.]{0,80}?đi học)\s+(?:khóa\s+)?(?:đào tạo\s+)?([\p{L}\p{N}][\p{L}\p{N}\s&/().,-]{4,120}?)(?=\s+(?:từ ngày|thời gian|tại|ở)\b|[.;])/iu);
+  if (match) return normalize(`Training course: ${match[1]}`);
+  const name = fileName.replace(/\.pdf$/i, "").replace(/^.*?Quyết định\s*(?:khóa)?\s*/iu, "").trim();
+  return name ? `Training course: ${name}` : null;
+};
+
+const extractTrainingLocation = (text) => {
+  const locationPattern = /địa\s*điểm(?:\s+tổ\s*chức)?\s*[:\-]?\s*(.{8,240}?)(?=\.\s*[•▪◦]\s*(?:từ ngày|thời gian|kinh phí|chi phí|danh sách)|[.;]\s*(?:Điều|Nơi nhận)\b|$)/iu;
+  const locationMatch = text.match(locationPattern);
+  if (locationMatch) return cleanLocation(locationMatch[1]);
+
+  // "Tại" is deliberately a fallback: legal documents contain many unrelated
+  // occurrences before the actual training venue.
+  const venueMatch = text.match(/\btại\s*[:\-]?\s*(.{8,240}?)(?=\.\s*[•▪◦]\s*(?:từ ngày|thời gian|kinh phí|chi phí|danh sách)|[.;]\s*(?:Điều|Nơi nhận)\b|$)/iu);
+  return cleanLocation(venueMatch?.[1]) || null;
+};
+
+const extractTrainingDateRange = (text) => {
+  const match = text.match(/từ\s+(?:ngày\s*)?(\d{1,2})\s*(?:\/|tháng\s*)(\d{1,2})\s*(?:\/|năm\s*)(\d{4})\s*(?:đến|[-–—])\s*(?:ngày\s*)?(\d{1,2})\s*(?:\/|tháng\s*)(\d{1,2})\s*(?:\/|năm\s*)(\d{4})/iu);
+  if (!match) return null;
+  const departureDate = `${match[3]}-${match[2].padStart(2, "0")}-${match[1].padStart(2, "0")}`;
+  const returnDate = `${match[6]}-${match[5].padStart(2, "0")}-${match[4].padStart(2, "0")}`;
+  return returnDate >= departureDate ? { departureDate, returnDate } : null;
+};
+
 const parseBackupEmployeeCodes = (text) => {
   const codes = new Set();
   const normalizedText = normalize(text);
@@ -266,7 +314,7 @@ const parseBackupEmployeeCodes = (text) => {
 
 export async function parseBusinessTripPdf(file) {
   const { GlobalWorkerOptions, getDocument } = await import("pdfjs-dist");
-  if (typeof window !== "undefined") {
+  if (typeof window !== "undefined" && typeof document !== "undefined") {
     const { default: pdfWorker } = await import("pdfjs-dist/build/pdf.worker.min.mjs?url");
     GlobalWorkerOptions.workerSrc = pdfWorker;
   }
@@ -278,7 +326,7 @@ export async function parseBusinessTripPdf(file) {
     const page = await pdf.getPage(pageNumber);
     const content = await page.getTextContent();
     const pageRows = buildRows(content.items);
-    pages.push({ pageNumber, text: pageRows.map((row) => row.text).join("\n") });
+    pages.push({ pageNumber, rows: pageRows, text: pageRows.map((row) => row.text).join("\n") });
     rows.push(...pageRows);
   }
 
@@ -287,21 +335,26 @@ export async function parseBusinessTripPdf(file) {
   if (!text) throw new Error("No readable text layer was found in this PDF.");
 
   const individualOrder = parseIndividualOrder(rows);
+  const trainingDecision = !individualOrder && /(?:quyết\s*định|quyet\s*dinh)[\s\S]{0,260}(?:đào\s*tạo|dao\s*tao)|khóa\s+(?:đào\s*tạo|học)/iu.test(text);
   const documentNumber = individualOrder
     ? null
     : text.match(/(?:^|\s)Số\s*(?:\/\s*№)?\s*:\s*([\w./-]+)/iu)?.[1] || null;
   const layout = individualOrder || parseLayoutFields(rows);
-  const content = layout.content || valueAfterLabel(
+  const content = (trainingDecision && extractTrainingContent(text, file.name)) || layout.content || valueAfterLabel(
     text,
     ["Nội dung công tác", "Mục đích công tác", "Nội dung"],
     ["Địa điểm", "Nơi công tác", "Ngày đi", "Thời gian", "Thành phần"],
   );
-  const location = cleanLocation(layout.location) || extractLocationFromText(text);
-  const { departureDate, returnDate } = resolveTravelDateRange(text, layout);
+  const location = (trainingDecision && extractTrainingLocation(text)) || cleanLocation(layout.location) || extractLocationFromText(text);
+  const trainingDates = trainingDecision && extractTrainingDateRange(text);
+  const { departureDate, returnDate } = trainingDates || resolveTravelDateRange(text, layout);
   const tableParticipants = individualOrder ? [] : parseTableParticipants(rows);
   const coordinateParticipants = individualOrder ? [] : parseCoordinateParticipants(rows);
+  const trainingParticipants = trainingDecision ? parseTrainingDecisionParticipants(pages[2]?.rows || []) : [];
   const parsedParticipants = individualOrder?.participants?.length
     ? individualOrder.participants
+    : trainingParticipants.length
+      ? trainingParticipants
     : tableParticipants.length
       ? tableParticipants
       : coordinateParticipants.length
@@ -321,7 +374,7 @@ export async function parseBusinessTripPdf(file) {
   return {
     fileName: file.name,
     pageCount: pdf.numPages,
-    documentType: layout.documentType || "business_trip_proposal",
+    documentType: layout.documentType || (trainingDecision ? "training_decision" : "business_trip_proposal"),
     documentNumber,
     content,
     location,
@@ -335,7 +388,7 @@ export async function parseBusinessTripPdf(file) {
       !content && "Business trip content was not detected.",
       !location && "Location was not detected.",
       (!departureDate || !returnDate) && "The complete travel date range was not detected.",
-      participants.length === 0 && "No participant employee IDs were detected.",
+      participants.length === 0 && (trainingDecision ? "No participant employee IDs were detected on page 3." : "No participant employee IDs were detected."),
     ].filter(Boolean),
     pages,
   };
